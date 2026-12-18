@@ -1,33 +1,57 @@
-import os
+import hashlib
+import logging
+import secrets
 from typing import Optional
-from dotenv import load_dotenv
-from fastapi import FastAPI, Header
+
+import httpx
+from fastapi import Cookie, FastAPI, Header, HTTPException, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError as PydanticValidationError
-from models.api import ChatResponse, ChatRequest, ValidationError
-from service import AIAgentService
-from utils.JwtExtractor import extract_user_id_from_jwt
+from redis.exceptions import RedisError
 
-load_dotenv()
-app = FastAPI(
-    title="AI Medical Appointment Agent",
-    description="Intelligent AI agent for medical appointment booking and patient assistance",
-    version="1.0.0"
+from config.settings import Settings
+from models.api import ChatRequest, ChatResponse, ValidationError
+from services.appointment_manager import BackendAccessError
+from services.service import AIAgentService
+
+settings = Settings()
+logger = logging.getLogger(__name__)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
 )
 
-# CORS Configuration
-frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+logging.getLogger("httpx").setLevel(logging.WARNING)
+app = FastAPI(
+    title="HeyDoctor AI Agent",
+    description="Intelligent AI agent for medical appointment booking and patient assistance",
+    version="2.0.0",
+)
+
+# CORS – never combine wildcard origins with allow_credentials=True
+# (browsers reject such responses with a CORS error).
+frontend_url = settings.frontend_url
+_allowed_origins = [frontend_url]
+if settings.allow_all_origins:
+    # Development convenience – disable in production!
+    _allowed_origins = ["*"]
+    logger.warning(
+        "ALLOW_ALL_ORIGINS=true – CORS is open to all origins. Do NOT use in production."
+    )
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[frontend_url, "http://localhost:8080", "*"],  # Add backend and allow all for development
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=_allowed_origins,
+    allow_credentials="*"
+    not in _allowed_origins,  # credentials only when origins are explicit
+    allow_methods=["POST", "GET", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
-agent_service = AIAgentService()
+agent_service = AIAgentService(settings)
+
 
 # Custom exception handler for validation errors
 @app.exception_handler(RequestValidationError)
@@ -35,107 +59,146 @@ async def validation_exception_handler(request, exc):
     """Handle Pydantic validation errors"""
     errors = []
     for error in exc.errors():
-        errors.append({
-            "field": ".".join(str(loc) for loc in error["loc"]),
-            "message": error["msg"],
-            "error_code": "VALIDATION_ERROR"
-        })
-    
+        errors.append(
+            {
+                "field": ".".join(str(loc) for loc in error["loc"]),
+                "message": error["msg"],
+                "error_code": "VALIDATION_ERROR",
+            }
+        )
+
     return JSONResponse(
         status_code=422,
         content={
             "success": False,
             "message": "Invalid request data",
-            "validation_errors": errors
-        }
+            "validation_errors": errors,
+        },
     )
 
+
 @app.post("/ai/chat", response_model=ChatResponse)
-async def chat_endpoint(request: ChatRequest, authorization: Optional[str] = Header(None)):
+async def chat_endpoint(
+    request: ChatRequest,
+    browser: Response,
+    guest_id: Optional[str] = Cookie(None),
+    authorization: Optional[str] = Header(None),
+):
     """
-    Main chat endpoint for AI conversation
-    
-    Args:
-        request: Chat request with user_id and message
-        authorization: Optional JWT token from Authorization header
-    
-    Returns:
-        ChatResponse with AI response and metadata
+    Main chat endpoint.
+
+    The ``conversation_id`` field in the request body lets the frontend
+    maintain separate chat threads per user.  On first message omit it and
+    the server creates a new conversation; echo it back in all subsequent
+    requests to resume the same thread.
     """
-    try:
-        # Validate request
-        if not request.message or not request.message.strip():
-            return ChatResponse(
-                response="Message cannot be empty",
-                success=False,
-                validation_errors=[ValidationError(
-                    field="message",
-                    message="Message cannot be empty",
-                    error_code="REQUIRED_FIELD"
-                )]
+    jwt_token = None
+    if authorization is None:
+        if not guest_id:
+            guest_id = secrets.token_urlsafe(32)
+            browser.set_cookie(
+                "guest_id",
+                guest_id,
+                httponly=True,
+                samesite="lax",
+                secure=settings.cookie_secure,
             )
-        
-        # Extract JWT token from Authorization header if present
-        jwt_token = None
-        user_id='anonymous'
-        if authorization and authorization.startswith("Bearer "):
-            jwt_token = authorization[7:]  # Remove "Bearer " prefix
-            user_id = extract_user_id_from_jwt(jwt_token)
+        user_id = "guest:" + hashlib.sha256(guest_id.encode()).hexdigest()
+    else:
+        backend = settings.backend_url
+        try:
+            async with httpx.AsyncClient(
+                timeout=settings.identity_timeout_seconds
+            ) as client:
+                identity = await client.get(
+                    backend + "/api/v1/auth/me",
+                    headers={"Authorization": authorization},
+                )
+            if identity.status_code in (401, 403):
+                raise HTTPException(identity.status_code, "Please sign in again")
+            identity.raise_for_status()
+            email = identity.json()["email"]
+            if not isinstance(email, str) or not email.strip():
+                raise ValueError("Invalid identity")
+            user_id = "patient:" + hashlib.sha256(email.encode()).hexdigest()
+            jwt_token = authorization.split(None, 1)[1]
+        except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+            raise HTTPException(503, "Identity service unavailable") from exc
 
-        
-        response = await agent_service.process_message(
-            user_id=user_id,
-            message=request.message,
-            jwt_token=jwt_token
-        )
-        return response
-
-    except PydanticValidationError as e:
-        # Handle Pydantic validation errors
+    try:
+        with agent_service.sessions.turn(request.conversation_id) as ready:
+            if not ready:
+                raise HTTPException(
+                    409, "Wait for the previous reply before continuing."
+                )
+            return await agent_service.process_message(
+                user_id=user_id,
+                message=request.message,
+                jwt_token=jwt_token,
+                conversation_id=request.conversation_id,
+            )
+    except HTTPException:
+        raise
+    except BackendAccessError as exc:
+        raise HTTPException(
+            exc.status, "Please sign in again" if exc.status == 401 else "Access denied"
+        ) from exc
+    except RedisError as exc:
+        raise HTTPException(
+            503, "Chat storage unavailable. Check booking status before retrying."
+        ) from exc
+    except PydanticValidationError as exc:
         validation_errors = [
             ValidationError(
-                field=str(err.get("loc", [""])[0]),
+                field=str((err.get("loc") or ["general"])[0]),
                 message=err.get("msg", "Validation error"),
-                error_code="VALIDATION_ERROR"
+                error_code="VALIDATION_ERROR",
             )
-            for err in e.errors()
+            for err in exc.errors()
         ]
         return ChatResponse(
             response="Please check your input and try again",
             success=False,
-            validation_errors=validation_errors
+            validation_errors=validation_errors,
         )
-    except ValueError as e:
-        # Handle value errors
+    except ValueError:
         return ChatResponse(
-            response=str(e),
+            response="Please check your input.",
             success=False,
-            validation_errors=[ValidationError(
-                field="general",
-                message=str(e),
-                error_code="VALUE_ERROR"
-            )]
+            validation_errors=[
+                ValidationError(
+                    field="general",
+                    message="Please check your input.",
+                    error_code="VALUE_ERROR",
+                )
+            ],
         )
-    except Exception as e:
-        print(f"[API Error] {str(e)}")
-        import traceback
-        traceback.print_exc()
-        return ChatResponse(
-            response="An unexpected error occurred. Please try again later.",
-            success=False,
-            intent="UNKNOWN"
+    except Exception:
+        logger.error("Unhandled chat error")
+        return JSONResponse(
+            status_code=500,
+            content={
+                "success": False,
+                "response": "An unexpected error occurred. Please try again later.",
+                "intent": "UNKNOWN",
+                "data": None,
+                "suggestions": None,
+            },
         )
+
 
 @app.get("/health")
 def health_check():
-    """Health check endpoint"""
-    gemini_status = "OK" if os.getenv("GEMINI_API_KEY") else "NOT_CONFIGURED"
-    backend_url = os.getenv("BACKEND_URL", "http://localhost:9090")
-    
+    """Lightweight health check – does NOT instantiate the LLM."""
     return {
         "status": "ok",
-        "service": "AI Medical Appointment Agent",
-        "gemini_api": gemini_status,
-        "backend_url": backend_url,
-        "version": "1.0.0"
+        "service": "HeyDoctor AI Agent",
+        "version": "2.0.0",
     }
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = settings.port
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)

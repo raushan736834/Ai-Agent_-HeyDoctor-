@@ -1,7 +1,9 @@
 from enum import Enum
 
+
 class IntentType(str, Enum):
     """Classification of user intents"""
+
     GREETING = "GREETING"
     PATIENT_QUERY = "PATIENT_QUERY"
     CHECK_AVAILABILITY = "CHECK_AVAILABILITY"
@@ -15,5 +17,3 @@ class IntentType(str, Enum):
     INSURANCE_QUERY = "INSURANCE_QUERY"
     FAREWELL = "FAREWELL"
     UNKNOWN = "UNKNOWN"
-
-

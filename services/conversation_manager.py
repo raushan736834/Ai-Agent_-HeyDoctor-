@@ -1,165 +1,247 @@
 import json
-import os
-from typing import Dict, List, Optional, Any
+import logging
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from time import monotonic
+from typing import Dict, List, Optional
+
 import redis
 
+from config.settings import Settings
+from models.state import ConversationSession
+
+logger = logging.getLogger(__name__)
+
+MAX_HISTORY_ITEMS = 50
+
+
 class ConversationManager:
-    """Manages conversation sessions and history using Redis"""
-    
-    def __init__(self):
-        redis_host = os.getenv("REDIS_HOST", "localhost")
-        redis_port = int(os.getenv("REDIS_PORT", "6379"))
-        redis_password = os.getenv("REDIS_PASSWORD", None)
-        
+    """
+    Manages conversation sessions and history.
+
+    Redis keys::
+
+        chat_session:{conversation_id}  ->  JSON ConversationSession
+        chat_history:{conversation_id}  ->  Redis list of JSON messages
+
+    Set REDIS_ALLOW_FALLBACK=false in production to disable in-memory fallback.
+    """
+
+    def __init__(self, settings: Settings | None = None) -> None:
+        settings = settings or Settings()
+        self._busy = set()
+        self._expiry = {}
+        self.session_hours = settings.session_ttl_hours
+        self.history_hours = settings.history_ttl_hours
+        redis_host = settings.redis_host
+        redis_port = settings.redis_port
+        redis_password = (
+            settings.redis_password.get_secret_value()
+            if settings.redis_password
+            else None
+        )
+        allow_fallback = settings.redis_allow_fallback
+
         try:
-            self.redis_client = redis.Redis(
+            self._redis = redis.Redis(
                 host=redis_host,
                 port=redis_port,
                 password=redis_password,
-                decode_responses=True
+                username=settings.redis_username or None,
+                decode_responses=True,
+                socket_connect_timeout=settings.redis_timeout_seconds,
+                socket_timeout=settings.redis_timeout_seconds,
             )
-            # Test connection
-            self.redis_client.ping()
-            self.use_redis = True
-            print(f"✓ Connected to Redis at {redis_host}:{redis_port}")
-        except Exception as e:
-            print(f"⚠ Redis connection failed: {e}. Using in-memory storage.")
-            self.use_redis = False
-            self.memory_storage = {}
-    
-    def _get_session_key(self, user_id: str) -> str:
-        """Generate Redis key for session"""
-        return f"chat_session:{user_id}"
-    
-    def _get_history_key(self, user_id: str) -> str:
-        """Generate Redis key for conversation history"""
-        return f"chat_history:{user_id}"
-    
-    def start_session(self, user_id: str, metadata: Optional[Dict] = None) -> Dict:
-        """Start a new conversation session"""
-        session_data = {
-            "user_id": user_id,
-            "started_at": datetime.now().isoformat(),
-            "last_activity": datetime.now().isoformat(),
-            "metadata": metadata or {},
-            "context": {}
-        }
-        
-        session_key = self._get_session_key(user_id)
-        
-        if self.use_redis:
-            # Store session with 1 hour expiry
-            self.redis_client.setex(
-                session_key,
-                timedelta(hours=1),
-                json.dumps(session_data)
+            self._redis.ping()
+            self._use_redis = True
+            logger.info(
+                "ConversationManager: connected to Redis at %s:%s",
+                redis_host,
+                redis_port,
             )
-        else:
-            self.memory_storage[session_key] = session_data
-        
-        return session_data
-    
-    def get_session(self, user_id: str) -> Optional[Dict]:
-        """Get existing session or create new one"""
-        session_key = self._get_session_key(user_id)
-        
-        if self.use_redis:
-            session_data = self.redis_client.get(session_key)
-            if session_data:
-                return json.loads(session_data)
-        else:
-            if session_key in self.memory_storage:
-                return self.memory_storage[session_key]
-        
-        # No active session, create new one
-        return self.start_session(user_id)
-    
-    def update_session_context(self, user_id: str, context_updates: Dict) -> None:
-        """Update session context with new information"""
-        session = self.get_session(user_id)
-        session["context"].update(context_updates)
-        session["last_activity"] = datetime.now().isoformat()
-        
-        session_key = self._get_session_key(user_id)
-        
-        if self.use_redis:
-            self.redis_client.setex(
-                session_key,
-                timedelta(hours=1),
-                json.dumps(session)
+        except Exception as exc:
+            if not allow_fallback:
+                raise RuntimeError(
+                    f"Redis connection failed and REDIS_ALLOW_FALLBACK is not set: {exc}"
+                ) from exc
+            logger.warning(
+                "ConversationManager: Redis unavailable (%s). Using in-memory fallback "
+                "(NOT suitable for production).",
+                exc,
             )
+            self._use_redis = False
+            self._memory: Dict[str, str] = {}
+
+    # ------------------------------------------------------------------
+    # Redis key helpers  (keyed on conversation_id, NOT user_id)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _session_key(conversation_id: str) -> str:
+        return f"chat_session:{conversation_id}"
+
+    @staticmethod
+    def _history_key(conversation_id: str) -> str:
+        return f"chat_history:{conversation_id}"
+
+    def _load_session(self, conversation_id: str) -> Optional[ConversationSession]:
+        """Load and deserialise a session. Returns None on miss or parse error."""
+        key = self._session_key(conversation_id)
+        raw = self._redis.get(key) if self._use_redis else self._memory.get(key)
+        if not raw:
+            return None
+        try:
+            return ConversationSession.model_validate_json(raw)
+        except Exception:
+            logger.warning("Discarding corrupt session")
+            return None
+
+    # ------------------------------------------------------------------
+    # Session CRUD
+    # ------------------------------------------------------------------
+
+    def get_session(
+        self,
+        user_id: str,
+        conversation_id: Optional[str] = None,
+    ) -> ConversationSession:
+        """
+        Return an existing session or create a fresh one.
+
+        Validates that the loaded session belongs to *user_id*.
+        If there is an ownership mismatch, a new session is created.
+        """
+        if not self._use_redis:
+            now = monotonic()
+            for cid in [k for k, v in self._expiry.items() if v <= now]:
+                self._expiry.pop(cid)
+                self._memory.pop(self._session_key(cid), None)
+                self._memory.pop(self._history_key(cid), None)
+        if conversation_id:
+            session = self._load_session(conversation_id)
+            if session is not None:
+                if session.user_id != user_id:
+                    logger.warning(
+                        "Session owner changed. Starting a fresh conversation."
+                    )
+                    conversation_id = None  # never reuse conflicting ID
+                else:
+                    return session
+
+        new_conv_id = str(uuid.uuid4())
+        session = ConversationSession(conversation_id=new_conv_id, user_id=user_id)
+        self.save_session(session)
+        return session
+
+    def save_session(self, session: ConversationSession) -> None:
+        """Persist session to the store."""
+        session.last_activity = datetime.now()
+        key = self._session_key(session.conversation_id)
+        data = session.model_dump_json()
+        if self._use_redis:
+            self._redis.setex(key, timedelta(hours=self.session_hours), data)
         else:
-            self.memory_storage[session_key] = session
-    
-    def add_message(self, user_id: str, role: str, content: str, metadata: Optional[Dict] = None) -> None:
-        """Add a message to conversation history"""
+            self._memory[key] = data
+
+            self._expiry[session.conversation_id] = (
+                monotonic() + self.session_hours * 3600
+            )
+
+    @contextmanager
+    def turn(self, conversation_id):
+        """Allow a single in-flight turn per conversation across workers."""
+        if not conversation_id:
+            yield True
+            return
+        if not self._use_redis:
+            if conversation_id in self._busy:
+                yield False
+                return
+            self._busy.add(conversation_id)
+            try:
+                yield True
+            finally:
+                self._busy.discard(conversation_id)
+            return
+        key = "chat_turn:" + conversation_id
+        owner = uuid.uuid4().hex
+        if not self._redis.set(key, owner, nx=True, ex=180):
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            # A worker whose lease elapsed must never remove a newer lease.
+            with self._redis.pipeline() as pipe:
+                try:
+                    pipe.watch(key)
+                    if pipe.get(key) == owner:
+                        pipe.multi()
+                        pipe.delete(key)
+                        pipe.execute()
+                except redis.WatchError:
+                    pass
+
+    def add_message(
+        self,
+        conversation_id: str,
+        role: str,
+        content: str,
+        metadata: Optional[Dict] = None,
+    ) -> None:
+        """Append a message to the conversation history."""
         message = {
-            "role": role,  # 'user' or 'assistant'
+            "role": role,
             "content": content,
             "timestamp": datetime.now().isoformat(),
-            "metadata": metadata or {}
+            "metadata": metadata or {},
         }
-        
-        history_key = self._get_history_key(user_id)
-        
-        if self.use_redis:
-            # Add to list and keep last 50 messages
-            self.redis_client.lpush(history_key, json.dumps(message))
-            self.redis_client.ltrim(history_key, 0, 49)
-            self.redis_client.expire(history_key, timedelta(hours=24))
+        history_key = self._history_key(conversation_id)
+
+        if self._use_redis:
+            self._redis.lpush(history_key, json.dumps(message))
+            self._redis.ltrim(history_key, 0, MAX_HISTORY_ITEMS - 1)
+            self._redis.expire(history_key, timedelta(hours=self.history_hours))
         else:
-            if history_key not in self.memory_storage:
-                self.memory_storage[history_key] = []
-            self.memory_storage[history_key].insert(0, message)
-            self.memory_storage[history_key] = self.memory_storage[history_key][:50]
-    
-    def get_conversation_history(self, user_id: str, limit: int = 10) -> List[Dict]:
-        """Get recent conversation history"""
-        history_key = self._get_history_key(user_id)
-        
-        if self.use_redis:
-            messages = self.redis_client.lrange(history_key, 0, limit - 1)
-            return [json.loads(msg) for msg in messages]
-        else:
-            if history_key in self.memory_storage:
-                return self.memory_storage[history_key][:limit]
-            return []
-    
-    def get_context_string(self, user_id: str, limit: int = 5) -> str:
-        """Get conversation history formatted as context string for AI"""
-        history = self.get_conversation_history(user_id, limit)
-        
+            raw = self._memory.get(history_key, "[]")
+            try:
+                history: List[Dict] = json.loads(raw)
+            except json.JSONDecodeError:
+                history = []
+            history.insert(0, message)
+            self._memory[history_key] = json.dumps(history[:MAX_HISTORY_ITEMS])
+
+    def get_conversation_history(
+        self, conversation_id: str, limit: int = 10
+    ) -> List[Dict]:
+        """Return recent messages, newest first."""
+        history_key = self._history_key(conversation_id)
+
+        if self._use_redis:
+            messages = self._redis.lrange(history_key, 0, limit - 1)
+            result = []
+            for m in messages:
+                try:
+                    result.append(json.loads(m))
+                except json.JSONDecodeError:
+                    logger.warning("Skipping malformed history item")
+            return result
+        raw = self._memory.get(history_key)
+        if raw:
+            try:
+                return json.loads(raw)[:limit]
+            except json.JSONDecodeError:
+                return []
+        return []
+
+    def get_context_string(self, conversation_id: str, limit: int = 6) -> str:
+        """Return recent history as plain text for LLM context."""
+        history = list(reversed(self.get_conversation_history(conversation_id, limit)))
         if not history:
             return ""
-        
-        # Reverse to get chronological order
-        history = list(reversed(history))
-        
-        context_lines = []
-        for msg in history:
-            role = "User" if msg["role"] == "user" else "Assistant"
-            context_lines.append(f"{role}: {msg['content']}")
-        
-        return "\n".join(context_lines)
-    
-    def end_session(self, user_id: str) -> None:
-        """End conversation session"""
-        session_key = self._get_session_key(user_id)
-        
-        if self.use_redis:
-            self.redis_client.delete(session_key)
-        else:
-            if session_key in self.memory_storage:
-                del self.memory_storage[session_key]
-    
-    def clear_history(self, user_id: str) -> None:
-        """Clear conversation history"""
-        history_key = self._get_history_key(user_id)
-        
-        if self.use_redis:
-            self.redis_client.delete(history_key)
-        else:
-            if history_key in self.memory_storage:
-                del self.memory_storage[history_key]
-
+        lines = [
+            f"{'User' if m['role'] == 'user' else 'Assistant'}: {m['content']}"
+            for m in history
+        ]
+        return "\n".join(lines)
